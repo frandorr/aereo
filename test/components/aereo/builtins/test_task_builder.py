@@ -295,3 +295,49 @@ def test_grouped_task_builder_no_init_params():
                 init_params={},  # pyright: ignore[reportCallIssue]
             )
         )
+
+
+def test_grouped_task_builder_clip_to_aoi_bounds_tightly_and_keeps_grid_cells():
+    """clip_to_aoi=True keeps task.bbox tight to target_aoi while preserving grid_cells."""
+    # 5 km-ish box straddling two 10 km MajorTOM cells (~0.05 deg wide).
+    small_aoi = box(-51.63, -30.08, -51.57, -30.03)
+    assets = _make_assets(
+        geometries=[box(-52.0, -31.0, -51.0, -29.0)],
+        crs_values=["EPSG:32722"],
+    )
+    job = _make_job(target_aoi=small_aoi)
+
+    unclipped = list(build_grouped_tasks(assets, job, clip_to_aoi=False))
+    clipped = list(build_grouped_tasks(assets, job, clip_to_aoi=True))
+
+    assert len(unclipped) == 1
+    assert len(clipped) == 1
+    assert clipped[0].grid_cells == unclipped[0].grid_cells
+    assert clipped[0].aoi is not None
+    assert unclipped[0].aoi is not None
+    assert clipped[0].aoi.bounds == pytest.approx(small_aoi.bounds)
+    assert clipped[0].aoi.area < unclipped[0].aoi.area
+
+
+def test_grouped_task_builder_clip_to_aoi_with_buffer_m():
+    """clip_to_aoi=True applies metric buffer_m around the clipped AOI."""
+    small_aoi = box(-51.63, -30.08, -51.57, -30.03)
+    assets = _make_assets(
+        geometries=[box(-52.0, -31.0, -51.0, -29.0)],
+        crs_values=["EPSG:32722"],
+    )
+    job = _make_job(target_aoi=small_aoi)
+
+    tight = list(build_grouped_tasks(assets, job, clip_to_aoi=True, buffer_m=0.0))
+    padded = list(build_grouped_tasks(assets, job, clip_to_aoi=True, buffer_m=500.0))
+
+    assert tight[0].aoi is not None
+    assert padded[0].aoi is not None
+    assert padded[0].aoi.bounds[0] < tight[0].aoi.bounds[0]
+    assert padded[0].aoi.bounds[1] < tight[0].aoi.bounds[1]
+    assert padded[0].aoi.bounds[2] > tight[0].aoi.bounds[2]
+    assert padded[0].aoi.bounds[3] > tight[0].aoi.bounds[3]
+    # Still much smaller than the unclipped 10 km MajorTOM cell union.
+    unclipped = list(build_grouped_tasks(assets, job, clip_to_aoi=False))
+    assert unclipped[0].aoi is not None
+    assert padded[0].aoi.area < unclipped[0].aoi.area
