@@ -12,13 +12,37 @@ from collections.abc import Sequence
 from typing import Any, cast
 from warnings import warn
 
-from aereo.grid import build_grid_cells, cells_bounds
+from aereo.grid import GridCell, build_grid_cells, cells_bounds
 from aereo.interfaces.core import ExtractionTask
 from aereo.pipeline import ExtractionJob
 from aereo.schemas import AssetSchema
+from aereo.spatial import reproject_geom
 from pandera.typing.geopandas import GeoDataFrame
 from pydantic import ConfigDict, validate_call
 from shapely.geometry.base import BaseGeometry
+
+_WGS84_CRS = "epsg:4326"
+
+
+def _clipped_chunk_aoi(
+    chunk: Sequence[GridCell],
+    group_aoi: BaseGeometry,
+    *,
+    buffer_m: float = 0.0,
+) -> BaseGeometry:
+    """Clip a chunk's bounds to *group_aoi* and apply optional metric padding."""
+    raw_chunk_box = shapely.geometry.box(*cells_bounds(chunk, buffer_m=0.0))
+    clipped = raw_chunk_box.intersection(group_aoi)
+    base_geom = clipped if not clipped.is_empty else raw_chunk_box
+    if buffer_m == 0.0:
+        return shapely.geometry.box(*base_geom.bounds)
+
+    utm_crs = chunk[0].utm_crs
+    geom_utm = reproject_geom(base_geom, src_epsg=_WGS84_CRS, dst_epsg=utm_crs)
+    expanded_wgs84 = reproject_geom(
+        geom_utm.buffer(buffer_m), src_epsg=utm_crs, dst_epsg=_WGS84_CRS
+    )
+    return shapely.geometry.box(*expanded_wgs84.bounds)
 
 
 @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
@@ -27,6 +51,7 @@ def build_grouped_tasks(
     job: ExtractionJob,
     cells_per_task: int | None = None,
     buffer_m: float = 0.0,
+    clip_to_aoi: bool = False,
 ) -> Sequence[ExtractionTask]:
     """Build extraction tasks from *search_results* using *job* configuration.
 
@@ -46,6 +71,14 @@ def build_grouped_tasks(
         buffer_m: Optional padding in metres around each chunk of grid cells.
             A value such as ``job.grid_dist * 0.1`` is useful when cropping
             assets to ensure edge pixels are included.
+        clip_to_aoi: When ``True``, bound each task's ``aoi`` (and hence
+            ``task.bbox``) to the intersection of its grid-cell chunk with the
+            resolved ``target_aoi`` (plus ``buffer_m``) instead of expanding to
+            the full MajorTOM grid-cell union. Useful for raw / native-projection
+            extractions (``reproject=None`` or ``reproject_mode="raw"``) on small
+            AOIs that straddle multiple grid cells, while keeping full MajorTOM
+            ``grid_cells`` indexing for ``artifacts.parquet``. Defaults to
+            ``False`` so grid-mode extractions always cover complete cells.
 
     Returns:
         A sequence of ``ExtractionTask`` objects ready for execution.
@@ -116,8 +149,11 @@ def build_grouped_tasks(
         )
 
         for chunk_index, chunk in enumerate(_chunks(cells, chunk_size)):
-            chunk_bounds = cells_bounds(chunk, buffer_m=buffer_m)
-            chunk_aoi = shapely.geometry.box(*chunk_bounds)
+            if clip_to_aoi:
+                chunk_aoi = _clipped_chunk_aoi(chunk, group_aoi, buffer_m=buffer_m)
+            else:
+                chunk_bounds = cells_bounds(chunk, buffer_m=buffer_m)
+                chunk_aoi = shapely.geometry.box(*chunk_bounds)
 
             task_id = _task_id(
                 job.name,

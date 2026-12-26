@@ -247,18 +247,55 @@ class LocalExecutor:
         self,
         tasks: Sequence[ExtractionTask],
     ) -> list[GeoDataFrame[ArtifactSchema]]:
-        """Run tasks through joblib, applying failure mode."""
+        """Run tasks through joblib, applying failure mode.
+
+        When a :class:`~aereo.cache.TaskResultCache` is configured, cached tasks
+        are resolved in the parent process *before* spawning the worker pool so
+        fully cached runs avoid worker startup time and memory overhead, and
+        partial misses spawn at most ``len(pending)`` workers.
+        """
+        results: list[GeoDataFrame[ArtifactSchema] | None] = [None] * len(tasks)
+        pending: list[tuple[int, ExtractionTask]] = []
+
+        if self.cache is not None:
+            for idx, task in enumerate(tasks):
+                if not task.job.overwrite:
+                    try:
+                        cached = self.cache.load(task)
+                    except Exception as exc:
+                        if self.failure_mode == _STRICT_MODE:
+                            raise
+                        logger.warning(
+                            "task_failed_best_effort",
+                            task_index=idx,
+                            error=str(exc),
+                        )
+                        continue
+                    if cached is not None:
+                        results[idx] = cached
+                        continue
+                pending.append((idx, task))
+        else:
+            pending = list(enumerate(tasks))
+
+        if not pending:
+            return [r for r in results if r is not None]
+
         backend = "threading" if self.use_threads else "loky"
+        n_jobs = (
+            min(self.workers, len(pending))
+            if self.workers is not None and self.workers > 0
+            else self.workers
+        )
         self._ran_parallel = True
         outcomes = cast(
             list[_TaskOutcome],
-            Parallel(n_jobs=self.workers, backend=backend)(
+            Parallel(n_jobs=n_jobs, backend=backend)(
                 delayed(_run_single_task_indexed)(idx, task, self.cache)
-                for idx, task in enumerate(tasks)
+                for idx, task in pending
             ),
         )
 
-        results: list[GeoDataFrame[ArtifactSchema] | None] = [None] * len(tasks)
         for outcome in outcomes:
             if outcome.error is not None:
                 if self.failure_mode == _STRICT_MODE:
